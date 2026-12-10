@@ -44,3 +44,12 @@ Notes on the selected PRs:
 ## Version
 
 `setup.py`: `0.23.3` → `0.23.3+doorbell.1`.
+
+## Local fix: config refresh woke the sleeping doorbell (0.23.3+doorbell.2)
+
+Not from an upstream PR. A battery doorbell pushes `cmd_id 580` (modifyCfg,
+`cmdId 208` = power LED / IR lights) right after it goes to sleep. The library
+read that config at once, which woke the doorbell, which then went to sleep
+and pushed 580 again: a wake-up every 15–30 s. Upstream main has the same
+handler. Config changes reported by a sleeping battery camera are now read
+when the camera wakes up by itself.

@@ -221,6 +221,8 @@ class Baichuan:
         self._work_mode_battery: dict[int, str] = {}
         self._work_mode_battery_list: dict[int, list[str]] = {}
         self._work_mode_powered: dict[int, str] = {}
+        # config changes reported by a sleeping battery camera, read when it wakes up
+        self._pending_cfg_refresh: dict[int, set[int]] = {}
         self._work_mode_powered_list: dict[int, list[str]] = {}
         self._ptz_running: dict[int, bool] = {}
         self._ptz_position: dict[int, dict[str, str]] = {}
@@ -864,6 +866,23 @@ class Baichuan:
             "https://support.reolink.com/articles/61043321354265-Introduction-to-Reolink-Local-Device-and-Account-Device/"
         )
 
+    def _refresh_modified_cfg(self, cmd_id_modified: int, channel: int | None) -> None:
+        """Read a config the camera reported as modified (push cmd_id 580)"""
+        if cmd_id_modified == 342 and channel is not None:
+            self._loop.create_task(self.GetAllAiAlarm(channel))
+            return
+        if cmd_id_modified in {54, 81} and channel is not None:
+            self._loop.create_task(self.GetRec(channel))  # both 81 and 54 refresh needed
+            return
+        if cmd_id_modified not in {26, 56, 70, 208, 212, 217, 232, 264, 527, 529, 531, 549, 551, 574}:
+            return
+        self._loop.create_task(self._send_and_parse(cmd_id_modified, channel))
+
+    def _refresh_pending_cfg(self, channel: int) -> None:
+        """Read the config changes a battery camera reported while it was sleeping"""
+        for cmd_id_modified in sorted(self._pending_cfg_refresh.pop(channel, set())):
+            self._refresh_modified_cfg(cmd_id_modified, channel)
+
     async def _send_and_parse(self, cmd_id: int, channel: int | None = None, sub_channel: int | None = None) -> None:
         """Send the command and parse the response"""
         rec_body = await self.send(cmd_id=cmd_id, channel=channel, sub_channel=sub_channel)
@@ -1117,6 +1136,8 @@ class Baichuan:
                 if state != self.http_api._sleep.get(channel):
                     _LOGGER.debug("Reolink %s TCP event channel %s, sleeping: %s", self.http_api.nvr_name, channel, state)
                 self.http_api._sleep[channel] = state
+                if not state:
+                    self._refresh_pending_cfg(channel)
                 if (state := get_value_from_xml(event, "state")) is not None:
                     online = state == "connect"
                     if online != self._channel_online.get(channel):
@@ -1407,15 +1428,15 @@ class Baichuan:
         elif cmd_id == 580:  # modify Cfg
             channel = self._get_channel_from_xml_element(root)
             cmd_id_modified = get_value_from_xml(root, "cmdId", int)
-            if cmd_id_modified == 342 and channel is not None:
-                self._loop.create_task(self.GetAllAiAlarm(channel))
+            if cmd_id_modified is None:
                 return
-            if cmd_id_modified in {54, 81} and channel is not None:
-                self._loop.create_task(self.GetRec(channel))  # both 81 and 54 refresh needed
+            if channel is not None and self.http_api.supported(channel, "battery") and self.http_api.sleeping(channel):
+                # A battery camera reports config changes (e.g. 208) when it goes to sleep, reading them right away
+                # would wake it up again, which repeats every few seconds. Read them when it wakes up by itself.
+                _LOGGER.debug("Reolink %s channel %s sleeping, reading modified cmd_id %s when it wakes up", self.http_api.nvr_name, channel, cmd_id_modified)
+                self._pending_cfg_refresh.setdefault(channel, set()).add(cmd_id_modified)
                 return
-            if cmd_id_modified not in {26, 56, 70, 208, 212, 217, 232, 264, 527, 529, 531, 549, 551, 574}:
-                return
-            self._loop.create_task(self._send_and_parse(cmd_id_modified, channel))
+            self._refresh_modified_cfg(cmd_id_modified, channel)
             return
 
         elif cmd_id == 588:  # manual record
@@ -1656,6 +1677,7 @@ class Baichuan:
             if self.http_api._sleep.get(channel):
                 _LOGGER.debug("Reolink %s webhook event, sleeping: False", self.http_api.nvr_name)
             self.http_api._sleep[channel] = False
+            self._refresh_pending_cfg(channel)
             cmd_ids.add(145)
             reason = data.get("reason")
             if reason == "doorbell":
